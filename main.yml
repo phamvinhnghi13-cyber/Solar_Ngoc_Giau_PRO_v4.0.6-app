@@ -1,0 +1,1206 @@
+name: Build Solar Ngoc Giau APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Capacitor & Android
+        run: |
+          mkdir -p www
+          if [ -f index.html ]; then cp -f index.html www/index.html; fi
+          mkdir -p www/music
+          if [ -d music ]; then cp -rf music/* www/music/ 2>/dev/null || true; fi
+          python3 - << 'PYMP3'
+          import os, urllib.request
+          tracks = {
+              "tuu-am.mp3": "1WzPqA-1AYh4699FPcC3Nt491SlSPqTr3",
+              "duyen-phan.mp3": "1Oplrvq-64MI17kEOoNCoHy1LjaK3YcPx",
+              "ve-duoi-mai-nha.mp3": "1Bi_WtSWI79pS3F0r4xeRvV8QRaCtVEzW",
+              "nho-oi.mp3": "1Sgq4J6qKJmUoDHQl0Pf_Zzlmvml2UXt4",
+          }
+          os.makedirs("www/music", exist_ok=True)
+          for fname, fid in tracks.items():
+              dst = os.path.join("www/music", fname)
+              if os.path.exists(dst) and os.path.getsize(dst) > 100000:
+                  print(f"Found local bundled MP3: {dst} ({os.path.getsize(dst)} bytes)")
+                  continue
+              url = f"https://drive.usercontent.google.com/download?id={fid}&export=download&confirm=t"
+              print(f"Auto-downloading {fname} from Google Drive ({fid})...")
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  data = resp.read()
+              if len(data) > 100000 and not data[:20].lstrip().startswith(b"<"):
+                  with open(dst, "wb") as out:
+                      out.write(data)
+                  print(f"Bundled {dst} ({len(data)} bytes) into APK!")
+              else:
+                  print(f"WARNING: Could not verify {fname} from Drive (size={len(data)})")
+          PYMP3
+          if [ ! -f www/index.html ]; then
+            echo "ERROR: Khong tim thay index.html trong repo!"
+            exit 1
+          fi
+          cat << 'EOF' > package.json
+          {
+            "name": "solar-ngoc-giau-pro",
+            "version": "4.0.6",
+            "private": true,
+            "dependencies": {
+              "@capacitor/android": "^7.0.0",
+              "@capacitor/cli": "^7.0.0",
+              "@capacitor/core": "^7.0.0"
+            }
+          }
+          EOF
+          cat << 'EOF' > capacitor.config.json
+          {
+            "appId": "com.solarngocgiau.pro",
+            "appName": "Solar Ngoc Giau PRO",
+            "webDir": "www",
+            "android": {
+              "allowMixedContent": true
+            },
+            "plugins": {
+              "CapacitorHttp": {
+                "enabled": true
+              }
+            }
+          }
+          EOF
+          npm install
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+
+      - name: Enable Internet, Network & Notification Permissions
+        run: |
+          python3 - << 'PY'
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              xml = f.read()
+
+          perms = [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.CAMERA",
+              "android.permission.ACCESS_WIFI_STATE",
+              "android.permission.CHANGE_WIFI_STATE",
+              "android.permission.ACCESS_FINE_LOCATION",
+              "android.permission.ACCESS_COARSE_LOCATION",
+              "android.permission.READ_PHONE_STATE",
+              "android.permission.BLUETOOTH",
+              "android.permission.BLUETOOTH_ADMIN",
+              "android.permission.BLUETOOTH_SCAN",
+              "android.permission.BLUETOOTH_CONNECT",
+              "android.permission.REQUEST_INSTALL_PACKAGES",
+              "android.permission.SYSTEM_ALERT_WINDOW",
+          ]
+          for p in perms:
+              if p not in xml:
+                  xml = xml.replace("<application", f'<uses-permission android:name="{p}" />\n    <application', 1)
+
+          if "usesCleartextTraffic" not in xml:
+              xml = xml.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+
+          queries_block = '    <queries>\n        <package android:name="com.eybond.smartclient.ess" />\n        <package android:name="com.eybond.smartclient" />\n    </queries>\n    <application'
+          if "com.eybond.smartclient.ess" not in xml:
+              xml = xml.replace("<application", queries_block, 1)
+
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              f.write(xml)
+          print("Updated AndroidManifest.xml with permissions & SmartESS <queries>!")
+
+          import os
+          main_act_path = "android/app/src/main/java/com/solarngocgiau/pro/MainActivity.java"
+          os.makedirs(os.path.dirname(main_act_path), exist_ok=True)
+          java_lines = [
+              "package com.solarngocgiau.pro;",
+              "",
+              "import android.Manifest;",
+              "import android.content.Context;",
+              "import android.content.SharedPreferences;",
+              "import android.content.res.AssetManager;",
+              "import android.content.Intent;",
+              "import android.content.pm.PackageManager;",
+              "import android.bluetooth.BluetoothAdapter;",
+              "import android.bluetooth.BluetoothDevice;",
+              "import android.bluetooth.BluetoothManager;",
+              "import android.bluetooth.BluetoothSocket;",
+              "import java.io.OutputStream;",
+              "import java.nio.charset.StandardCharsets;",
+              "import java.util.Set;",
+              "import java.util.UUID;",
+              "import android.graphics.Color;",
+              "import android.graphics.PixelFormat;",
+              "import android.graphics.drawable.GradientDrawable;",
+              "import android.view.Gravity;",
+              "import android.view.MotionEvent;",
+              "import android.view.View;",
+              "import android.view.WindowManager;",
+              "import android.widget.FrameLayout;",
+              "import android.widget.ImageView;",
+              "import android.widget.TextView;",
+              "import android.net.Uri;",
+              "import android.os.Environment;",
+              "import androidx.core.content.FileProvider;",
+              "import java.io.BufferedInputStream;",
+              "import java.io.ByteArrayOutputStream;",
+              "import java.io.File;",
+              "import java.io.FileInputStream;",
+              "import java.io.FileOutputStream;",
+              "import java.io.InputStream;",
+              "import java.net.HttpURLConnection;",
+              "import java.net.URL;",
+              "import java.util.regex.Matcher;",
+              "import java.util.regex.Pattern;",
+              "import android.net.ConnectivityManager;",
+              "import android.net.Network;",
+              "import android.net.NetworkCapabilities;",
+              "import android.net.wifi.ScanResult;",
+              "import android.net.wifi.WifiConfiguration;",
+              "import android.net.wifi.WifiInfo;",
+              "import android.net.wifi.WifiManager;",
+              "import android.net.wifi.WifiNetworkSuggestion;",
+              "import android.os.Build;",
+              "import android.os.Bundle;",
+              "import android.provider.Settings;",
+              "import android.telephony.PhoneStateListener;",
+              "import android.telephony.ServiceState;",
+              "import android.telephony.TelephonyCallback;",
+              "import android.telephony.TelephonyDisplayInfo;",
+              "import android.telephony.SubscriptionManager;",
+              "import android.telephony.TelephonyManager;",
+              "import android.webkit.JavascriptInterface;",
+              "import android.webkit.WebView;",
+              "import androidx.core.app.ActivityCompat;",
+              "import androidx.core.content.ContextCompat;",
+              "import com.getcapacitor.BridgeActivity;",
+              "import org.json.JSONArray;",
+              "import org.json.JSONObject;",
+              "import java.util.ArrayList;",
+              "import java.util.Collections;",
+              "import java.util.HashMap;",
+              "import java.util.List;",
+              "import java.util.Map;",
+              "",
+              "public class MainActivity extends BridgeActivity {",
+              "    private static final int REQ_WIFI_LOC = 5101;",
+              "    private static final int REQ_PHONE_STATE = 5102;",
+              "    private static final int REQ_BT = 5103;",
+              "    private volatile int cachedOverrideNetType = 0;",
+              "    private volatile int cachedDataNetType = 0;",
+              "    private boolean displayListenerRegistered = false;",
+              "    private volatile String pendingOtaApkPath = null;",
+              "    private volatile boolean otaDownloading = false;",
+              "    private volatile boolean pendingBubbleAfterPerm = false;",
+              "    private View floatingBubbleView = null;",
+              "",
+              "    @Override",
+              "    protected void onCreate(Bundle savedInstanceState) {",
+              "        checkAndResetStaleWebOta();",
+              "        super.onCreate(savedInstanceState);",
+              "        WebView wv = getBridge().getWebView();",
+              "        if (wv != null) {",
+              "            wv.getSettings().setMediaPlaybackRequiresUserGesture(false);",
+              "            wv.addJavascriptInterface(new SolarNativeBridge(), \"SolarNativeBridge\");",
+              "        }",
+              "        registerCellularDisplayListener();",
+              "    }",
+              "",
+              "    @Override",
+              "    public void onResume() {",
+              "        super.onResume();",
+              "        removeChatBubble();",
+              "        if (pendingBubbleAfterPerm) {",
+              "            pendingBubbleAfterPerm = false;",
+              "            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {",
+              "                showChatBubbleAndMinimize();",
+              "            }",
+              "        }",
+              "        if (pendingOtaApkPath != null) {",
+              "            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || getPackageManager().canRequestPackageInstalls()) {",
+              "                String path = pendingOtaApkPath;",
+              "                pendingOtaApkPath = null;",
+              "                File f = new File(path);",
+              "                if (f.exists() && f.length() > 100000) launchApkInstaller(f);",
+              "            }",
+              "        }",
+              "    }",
+              "",
+              "    private void removeChatBubble() {",
+              "        runOnUiThread(() -> {",
+              "            try {",
+              "                if (floatingBubbleView != null) {",
+              "                    WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);",
+              "                    if (wm != null) wm.removeView(floatingBubbleView);",
+              "                    floatingBubbleView = null;",
+              "                }",
+              "            } catch (Exception ignored) { floatingBubbleView = null; }",
+              "        });",
+              "    }",
+              "",
+              "    private void showChatBubbleAndMinimize() {",
+              "        runOnUiThread(() -> {",
+              "            try {",
+              "                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {",
+              "                    pendingBubbleAfterPerm = true;",
+              "                    Intent perm = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse(\"package:\" + getPackageName()));",
+              "                    perm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);",
+              "                    startActivity(perm);",
+              "                    return;",
+              "                }",
+              "                removeChatBubble();",
+              "                final WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);",
+              "                if (wm == null) return;",
+              "                final float d = getResources().getDisplayMetrics().density;",
+              "                final int size = (int) (60 * d);",
+              "                final int closeSz = (int) (20 * d);",
+              "                final FrameLayout root = new FrameLayout(this);",
+              "                ImageView icon = new ImageView(this);",
+              "                icon.setImageResource(R.mipmap.ic_launcher_round);",
+              "                icon.setScaleType(ImageView.ScaleType.CENTER_CROP);",
+              "                GradientDrawable bg = new GradientDrawable();",
+              "                bg.setShape(GradientDrawable.OVAL);",
+              "                bg.setColor(Color.WHITE);",
+              "                bg.setStroke((int) (2.5f * d), Color.parseColor(\"#16a34a\"));",
+              "                icon.setBackground(bg);",
+              "                icon.setPadding((int) (3 * d), (int) (3 * d), (int) (3 * d), (int) (3 * d));",
+              "                icon.setClipToOutline(true);",
+              "                FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(size, size);",
+              "                iconLp.topMargin = (int) (6 * d);",
+              "                iconLp.rightMargin = (int) (6 * d);",
+              "                root.addView(icon, iconLp);",
+              "                TextView closeBtn = new TextView(this);",
+              "                closeBtn.setText(\"×\");",
+              "                closeBtn.setTextColor(Color.WHITE);",
+              "                closeBtn.setTextSize(12);",
+              "                closeBtn.setGravity(Gravity.CENTER);",
+              "                GradientDrawable cbg = new GradientDrawable();",
+              "                cbg.setShape(GradientDrawable.OVAL);",
+              "                cbg.setColor(Color.parseColor(\"#dc2626\"));",
+              "                closeBtn.setBackground(cbg);",
+              "                FrameLayout.LayoutParams cLp = new FrameLayout.LayoutParams(closeSz, closeSz, Gravity.TOP | Gravity.END);",
+              "                root.addView(closeBtn, cLp);",
+              "                closeBtn.setOnClickListener(v -> removeChatBubble());",
+              "                int type = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY : WindowManager.LayoutParams.TYPE_PHONE;",
+              "                final WindowManager.LayoutParams lp = new WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);",
+              "                lp.gravity = Gravity.TOP | Gravity.START;",
+              "                lp.x = getResources().getDisplayMetrics().widthPixels - size - (int) (18 * d);",
+              "                lp.y = (int) (180 * d);",
+              "                icon.setOnTouchListener(new View.OnTouchListener() {",
+              "                    private int initX, initY; private float tx, ty; private boolean moved;",
+              "                    @Override public boolean onTouch(View v, MotionEvent ev) {",
+              "                        switch (ev.getAction()) {",
+              "                            case MotionEvent.ACTION_DOWN:",
+              "                                initX = lp.x; initY = lp.y; tx = ev.getRawX(); ty = ev.getRawY(); moved = false; return true;",
+              "                            case MotionEvent.ACTION_MOVE:",
+              "                                int dx = (int) (ev.getRawX() - tx); int dy = (int) (ev.getRawY() - ty);",
+              "                                if (Math.abs(dx) > 10 || Math.abs(dy) > 10) moved = true;",
+              "                                lp.x = initX + dx; lp.y = initY + dy;",
+              "                                try { wm.updateViewLayout(root, lp); } catch (Exception ignored) {}",
+              "                                return true;",
+              "                            case MotionEvent.ACTION_UP:",
+              "                                if (!moved) {",
+              "                                    removeChatBubble();",
+              "                                    Intent open = new Intent(MainActivity.this, MainActivity.class);",
+              "                                    open.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);",
+              "                                    startActivity(open);",
+              "                                } else {",
+              "                                    int screenW = getResources().getDisplayMetrics().widthPixels;",
+              "                                    lp.x = (lp.x + size / 2 < screenW / 2) ? (int) (8 * d) : (screenW - size - (int) (14 * d));",
+              "                                    try { wm.updateViewLayout(root, lp); } catch (Exception ignored) {}",
+              "                                }",
+              "                                return true;",
+              "                        }",
+              "                        return false;",
+              "                    }",
+              "                });",
+              "                wm.addView(root, lp);",
+              "                floatingBubbleView = root;",
+              "                moveTaskToBack(true);",
+              "            } catch (Exception ignored) {}",
+              "        });",
+              "    }",
+              "",
+              "    private void checkAndResetStaleWebOta() {",
+              "        try {",
+              "            SharedPreferences sp = getSharedPreferences(\"sng_ota_prefs\", MODE_PRIVATE);",
+              "            long curVc = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) ? getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode() : getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;",
+              "            long lastVc = sp.getLong(\"last_apk_vc\", -1L);",
+              "            if (lastVc != -1L && curVc > lastVc) {",
+              "                SharedPreferences capSp = getSharedPreferences(\"CapWebViewSettings\", MODE_PRIVATE);",
+              "                capSp.edit().remove(\"serverBasePath\").apply();",
+              "                File otaDir = new File(getFilesDir(), \"sng_web_ota\");",
+              "                if (otaDir.exists()) { File idx = new File(otaDir, \"index.html\"); if (idx.exists()) idx.delete(); }",
+              "            }",
+              "            if (lastVc != curVc) sp.edit().putLong(\"last_apk_vc\", curVc).apply();",
+              "        } catch (Exception ignored) {}",
+              "    }",
+              "",
+              "    private void copyAssetMusicToOta(File otaDir) {",
+              "        try {",
+              "            AssetManager am = getAssets();",
+              "            String[] files = am.list(\"public/music\");",
+              "            if (files == null || files.length == 0) return;",
+              "            File mDir = new File(otaDir, \"music\");",
+              "            if (!mDir.exists()) mDir.mkdirs();",
+              "            byte[] buf = new byte[16384];",
+              "            for (String name : files) {",
+              "                File dst = new File(mDir, name);",
+              "                if (dst.exists() && dst.length() > 10000) continue;",
+              "                InputStream in = am.open(\"public/music/\" + name);",
+              "                FileOutputStream fos = new FileOutputStream(dst);",
+              "                int n; while ((n = in.read(buf)) != -1) fos.write(buf, 0, n);",
+              "                fos.flush(); fos.close(); in.close();",
+              "            }",
+              "        } catch (Exception ignored) {}",
+              "    }",
+              "",
+              "    private void notifyOtaProgress(String status, int pct, long loaded, long total, String msg) {",
+              "        runOnUiThread(() -> {",
+              "            try {",
+              "                WebView wv = getBridge() != null ? getBridge().getWebView() : null;",
+              "                if (wv == null) return;",
+              "                String safeMsg = (msg == null ? \"\" : msg).replace(\"\\\\\", \"\\\\\\\\\").replace(\"\\\"\", \"\\\\\\\"\").replace(\"\\n\", \" \");",
+              "                String js = \"window.onSolarOtaProgress && window.onSolarOtaProgress({status:'\" + status + \"',percent:\" + pct + \",loaded:\" + loaded + \",total:\" + total + \",message:\\\"\" + safeMsg + \"\\\"});\";",
+              "                wv.evaluateJavascript(js, null);",
+              "            } catch (Exception ignored) {}",
+              "        });",
+              "    }",
+              "",
+              "    private void launchApkInstaller(File apkFile) {",
+              "        try {",
+              "            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {",
+              "                pendingOtaApkPath = apkFile.getAbsolutePath();",
+              "                notifyOtaProgress(\"need_permission\", 100, apkFile.length(), apkFile.length(), \"Hãy bật 'Cho phép từ nguồn này' rồi quay lại để cài đè bản mới!\");",
+              "                Intent perm = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse(\"package:\" + getPackageName()));",
+              "                perm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);",
+              "                startActivity(perm);",
+              "                return;",
+              "            }",
+              "            Uri apkUri = FileProvider.getUriForFile(this, getPackageName() + \".fileprovider\", apkFile);",
+              "            Intent install = new Intent(Intent.ACTION_VIEW);",
+              "            install.setDataAndType(apkUri, \"application/vnd.android.package-archive\");",
+              "            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);",
+              "            notifyOtaProgress(\"installing\", 100, apkFile.length(), apkFile.length(), \"Đã tải xong! Đang mở trình cài đè APK...\");",
+              "            startActivity(install);",
+              "        } catch (Exception e) {",
+              "            notifyOtaProgress(\"error\", 0, 0, 0, \"Không mở được trình cài đặt APK: \" + e.getMessage());",
+              "        }",
+              "    }",
+              "",
+              "    private String normalizeDriveApkUrl(String rawUrl) {",
+              "        if (rawUrl == null) return \"\";",
+              "        String s = rawUrl.trim();",
+              "        Matcher m = Pattern.compile(\"drive\\\\.google\\\\.com/file/d/([a-zA-Z0-9_-]{10,})\").matcher(s);",
+              "        if (m.find()) return \"https://drive.usercontent.google.com/download?id=\" + m.group(1) + \"&export=download&confirm=t\";",
+              "        m = Pattern.compile(\"[?&]id=([a-zA-Z0-9_-]{10,})\").matcher(s);",
+              "        if (s.contains(\"drive.\") && m.find()) return \"https://drive.usercontent.google.com/download?id=\" + m.group(1) + \"&export=download&confirm=t\";",
+              "        return s;",
+              "    }",
+              "",
+              "    private HttpURLConnection openFollowingRedirects(String startUrl, String cookie) throws Exception {",
+              "        String cur = startUrl;",
+              "        for (int i = 0; i < 8; i++) {",
+              "            HttpURLConnection conn = (HttpURLConnection) new URL(cur).openConnection();",
+              "            conn.setInstanceFollowRedirects(false);",
+              "            conn.setConnectTimeout(15000);",
+              "            conn.setReadTimeout(30000);",
+              "            conn.setRequestProperty(\"User-Agent\", \"Mozilla/5.0 (Linux; Android 13) SolarNgocGiauPRO\");",
+              "            if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty(\"Cookie\", cookie);",
+              "            int code = conn.getResponseCode();",
+              "            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {",
+              "                String loc = conn.getHeaderField(\"Location\");",
+              "                String setCookie = conn.getHeaderField(\"Set-Cookie\");",
+              "                if (setCookie != null && !setCookie.isEmpty()) cookie = setCookie.split(\";\")[0];",
+              "                conn.disconnect();",
+              "                if (loc == null || loc.isEmpty()) throw new Exception(\"Redirect rỗng\");",
+              "                cur = new URL(new URL(cur), loc).toString();",
+              "                continue;",
+              "            }",
+              "            return conn;",
+              "        }",
+              "        throw new Exception(\"Quá nhiều chuyển hướng khi tải APK\");",
+              "    }",
+              "",
+              "    @Override",
+              "    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {",
+              "        super.onRequestPermissionsResult(requestCode, permissions, grantResults);",
+              "        if (requestCode == REQ_PHONE_STATE) {",
+              "            registerCellularDisplayListener();",
+              "            notifyJsNetChanged();",
+              "        }",
+              "    }",
+              "",
+              "    private void notifyJsNetChanged() {",
+              "        runOnUiThread(() -> {",
+              "            try {",
+              "                WebView wv = getBridge() != null ? getBridge().getWebView() : null;",
+              "                if (wv != null) wv.evaluateJavascript(\"window.onSolarNetChanged && window.onSolarNetChanged();\", null);",
+              "            } catch (Exception ignored) {}",
+              "        });",
+              "    }",
+              "",
+              "    @SuppressWarnings(\"deprecation\")",
+              "    private TelephonyManager getDataTelephonyManager() {",
+              "        TelephonyManager base = (TelephonyManager) getApplicationContext().getSystemService(Context.TELEPHONY_SERVICE);",
+              "        if (base == null) return null;",
+              "        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {",
+              "            try {",
+              "                int subId = SubscriptionManager.getDefaultDataSubscriptionId();",
+              "                if (subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {",
+              "                    return base.createForSubscriptionId(subId);",
+              "                }",
+              "            } catch (Exception ignored) {}",
+              "        }",
+              "        return base;",
+              "    }",
+              "",
+              "    private String getDeviceLabel() {",
+              "        String man = Build.MANUFACTURER != null ? Build.MANUFACTURER.trim() : \"\";",
+              "        String mod = Build.MODEL != null ? Build.MODEL.trim() : \"\";",
+              "        String name = mod.toLowerCase().startsWith(man.toLowerCase()) ? mod : (man + \" \" + mod).trim();",
+              "        return name + \" • Android \" + Build.VERSION.RELEASE;",
+              "    }",
+              "",
+              "    private void registerCellularDisplayListener() {",
+              "        if (displayListenerRegistered) return;",
+              "        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {",
+              "            return;",
+              "        }",
+              "        try {",
+              "            TelephonyManager tm = getDataTelephonyManager();",
+              "            if (tm == null) return;",
+              "            if (Build.VERSION.SDK_INT >= 31) {",
+              "                class DisplayCb extends TelephonyCallback implements TelephonyCallback.DisplayInfoListener {",
+              "                    @Override",
+              "                    public void onDisplayInfoChanged(TelephonyDisplayInfo info) {",
+              "                        if (info != null) {",
+              "                            cachedDataNetType = info.getNetworkType();",
+              "                            cachedOverrideNetType = info.getOverrideNetworkType();",
+              "                            notifyJsNetChanged();",
+              "                        }",
+              "                    }",
+              "                }",
+              "                tm.registerTelephonyCallback(getMainExecutor(), new DisplayCb());",
+              "                displayListenerRegistered = true;",
+              "            } else if (Build.VERSION.SDK_INT >= 30) {",
+              "                PhoneStateListener listener = new PhoneStateListener() {",
+              "                    @Override",
+              "                    public void onDisplayInfoChanged(TelephonyDisplayInfo info) {",
+              "                        if (info != null) {",
+              "                            cachedDataNetType = info.getNetworkType();",
+              "                            cachedOverrideNetType = info.getOverrideNetworkType();",
+              "                            notifyJsNetChanged();",
+              "                        }",
+              "                    }",
+              "                };",
+              "                tm.listen(listener, PhoneStateListener.LISTEN_DISPLAY_INFO_CHANGED);",
+              "                displayListenerRegistered = true;",
+              "            }",
+              "        } catch (Exception ignored) {}",
+              "    }",
+              "",
+              "    class SolarNativeBridge {",
+              "        @JavascriptInterface",
+              "        public boolean openApp(String packageList) {",
+              "            if (packageList == null) return false;",
+              "            PackageManager pm = getPackageManager();",
+              "            for (String raw : packageList.split(\",\")) {",
+              "                String pkg = raw.trim();",
+              "                if (pkg.isEmpty()) continue;",
+              "                Intent launch = pm.getLaunchIntentForPackage(pkg);",
+              "                if (launch != null) {",
+              "                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);",
+              "                    startActivity(launch);",
+              "                    return true;",
+              "                }",
+              "            }",
+              "            return false;",
+              "        }",
+              "",
+              "        private String freqToBand(int freq) {",
+              "            if (freq >= 5925) return \"6 GHz\";",
+              "            if (freq >= 4900) return \"5 GHz\";",
+              "            if (freq >= 2400) return \"2.4 GHz\";",
+              "            return \"\";",
+              "        }",
+              "",
+              "        private String mapCellularGen(int netType, int overrideType, TelephonyManager tm) {",
+              "            // Android 11+ TelephonyDisplayInfo: 3=NR_NSA, 4=NR_NSA_MMWAVE, 5=NR_ADVANCED -> 5G",
+              "            if (overrideType == 3 || overrideType == 4 || overrideType == 5 || netType == 20) {",
+              "                return \"5G\";",
+              "            }",
+              "            // Backup: kiem tra ServiceState nrState (5G NSA tren Samsung / MobiFone / Viettel)",
+              "            if (tm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {",
+              "                try {",
+              "                    ServiceState ss = tm.getServiceState();",
+              "                    if (ss != null) {",
+              "                        String s = ss.toString();",
+              "                        if (s.contains(\"nrState=CONNECTED\") || s.contains(\"nrState=NOT_RESTRICTED\") || s.contains(\"mNrFrequencyRange=\") && !s.contains(\"mNrFrequencyRange=0\")) {",
+              "                            return \"5G\";",
+              "                        }",
+              "                    }",
+              "                } catch (Exception ignored) {}",
+              "            }",
+              "            if (overrideType == 1 || overrideType == 2) return \"4G+\";",
+              "            switch (netType) {",
+              "                case TelephonyManager.NETWORK_TYPE_LTE:",
+              "                case 18:",
+              "                case 19:",
+              "                    return \"4G\";",
+              "                case TelephonyManager.NETWORK_TYPE_UMTS:",
+              "                case TelephonyManager.NETWORK_TYPE_EVDO_0:",
+              "                case TelephonyManager.NETWORK_TYPE_EVDO_A:",
+              "                case TelephonyManager.NETWORK_TYPE_HSDPA:",
+              "                case TelephonyManager.NETWORK_TYPE_HSUPA:",
+              "                case TelephonyManager.NETWORK_TYPE_HSPA:",
+              "                case TelephonyManager.NETWORK_TYPE_EVDO_B:",
+              "                case TelephonyManager.NETWORK_TYPE_EHRPD:",
+              "                case TelephonyManager.NETWORK_TYPE_HSPAP:",
+              "                case 17:",
+              "                    return \"3G\";",
+              "                case TelephonyManager.NETWORK_TYPE_GPRS:",
+              "                case TelephonyManager.NETWORK_TYPE_EDGE:",
+              "                case TelephonyManager.NETWORK_TYPE_CDMA:",
+              "                case TelephonyManager.NETWORK_TYPE_1xRTT:",
+              "                case TelephonyManager.NETWORK_TYPE_IDEN:",
+              "                    return \"2G\";",
+              "                default:",
+              "                    return \"\";",
+              "            }",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public String getCurrentWifiInfo() {",
+              "            try {",
+              "                JSONObject o = new JSONObject();",
+              "                o.put(\"device\", getDeviceLabel());",
+              "                ConnectivityManager cm = (ConnectivityManager) getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);",
+              "                boolean onWifi = false;",
+              "                boolean onCellular = false;",
+              "                if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {",
+              "                    Network active = cm.getActiveNetwork();",
+              "                    NetworkCapabilities caps = active != null ? cm.getNetworkCapabilities(active) : null;",
+              "                    if (caps != null) {",
+              "                        onWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);",
+              "                        onCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);",
+              "                    }",
+              "                }",
+              "                if (onCellular && !onWifi) {",
+              "                    if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {",
+              "                        ActivityCompat.requestPermissions(MainActivity.this, new String[]{Manifest.permission.READ_PHONE_STATE}, REQ_PHONE_STATE);",
+              "                    } else {",
+              "                        registerCellularDisplayListener();",
+              "                    }",
+              "                    TelephonyManager tm = getDataTelephonyManager();",
+              "                    String carrier = \"\";",
+              "                    String gen = \"\";",
+              "                    if (tm != null) {",
+              "                        try { carrier = tm.getNetworkOperatorName() != null ? tm.getNetworkOperatorName().trim() : \"\"; } catch (Exception ignored) {}",
+              "                        int nType = cachedDataNetType;",
+              "                        try {",
+              "                            int liveType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N ? tm.getDataNetworkType() : tm.getNetworkType();",
+              "                            if (liveType != 0) nType = liveType;",
+              "                        } catch (SecurityException ignored) {}",
+              "                        gen = mapCellularGen(nType, cachedOverrideNetType, tm);",
+              "                    }",
+              "                    o.put(\"connected\", true);",
+              "                    o.put(\"mode\", \"cellular\");",
+              "                    o.put(\"ssid\", carrier.isEmpty() ? \"Dữ liệu di động\" : (\"Dữ liệu di động (\" + carrier + \")\"));",
+              "                    o.put(\"carrier\", carrier);",
+              "                    o.put(\"band\", gen);",
+              "                    o.put(\"mobileType\", gen);",
+              "                    return o.toString();",
+              "                }",
+              "                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);",
+              "                if (wm == null) return \"{}\";",
+              "                WifiInfo info = wm.getConnectionInfo();",
+              "                if (info != null && info.getNetworkId() != -1) {",
+              "                    String rawSsid = info.getSSID() != null ? info.getSSID().replace(\"\\\"\", \"\") : \"\";",
+              "                    if (\"<unknown ssid>\".equalsIgnoreCase(rawSsid)) rawSsid = \"\";",
+              "                    int freq = Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP ? info.getFrequency() : 0;",
+              "                    o.put(\"connected\", true);",
+              "                    o.put(\"mode\", \"wifi\");",
+              "                    o.put(\"ssid\", rawSsid);",
+              "                    o.put(\"freq\", freq);",
+              "                    o.put(\"band\", freqToBand(freq));",
+              "                    o.put(\"linkSpeed\", info.getLinkSpeed());",
+              "                    o.put(\"rssi\", info.getRssi());",
+              "                } else {",
+              "                    o.put(\"connected\", false);",
+              "                    o.put(\"mode\", \"none\");",
+              "                }",
+              "                return o.toString();",
+              "            } catch (Exception e) {",
+              "                return \"{}\";",
+              "            }",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public String scanWifi() {",
+              "            if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {",
+              "                ActivityCompat.requestPermissions(MainActivity.this, new String[]{Manifest.permission.ACCESS_FINE_LOCATION}, REQ_WIFI_LOC);",
+              "                return \"{\\\"needPermission\\\":true}\";",
+              "            }",
+              "            try {",
+              "                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);",
+              "                if (wm == null) return \"[]\";",
+              "                try { wm.startScan(); } catch (Exception ignored) {}",
+              "                String curSsid = \"\";",
+              "                WifiInfo info = wm.getConnectionInfo();",
+              "                if (info != null && info.getSSID() != null) {",
+              "                    curSsid = info.getSSID().replace(\"\\\"\", \"\");",
+              "                }",
+              "                List<ScanResult> results = wm.getScanResults();",
+              "                Map<String, ScanResult> best = new HashMap<>();",
+              "                if (results != null) {",
+              "                    for (ScanResult sr : results) {",
+              "                        if (sr == null || sr.SSID == null || sr.SSID.trim().isEmpty()) continue;",
+              "                        ScanResult prev = best.get(sr.SSID);",
+              "                        if (prev == null || sr.level > prev.level) best.put(sr.SSID, sr);",
+              "                    }",
+              "                }",
+              "                List<ScanResult> sorted = new ArrayList<>(best.values());",
+              "                Collections.sort(sorted, (a, b) -> Integer.compare(b.level, a.level));",
+              "                JSONArray arr = new JSONArray();",
+              "                for (ScanResult sr : sorted) {",
+              "                    JSONObject o = new JSONObject();",
+              "                    o.put(\"ssid\", sr.SSID);",
+              "                    o.put(\"level\", sr.level);",
+              "                    o.put(\"freq\", sr.frequency);",
+              "                    o.put(\"band\", freqToBand(sr.frequency));",
+              "                    String cap = sr.capabilities != null ? sr.capabilities.toUpperCase() : \"\";",
+              "                    o.put(\"secured\", cap.contains(\"WPA\") || cap.contains(\"WEP\") || cap.contains(\"PSK\") || cap.contains(\"EAP\"));",
+              "                    o.put(\"connected\", sr.SSID.equals(curSsid));",
+              "                    arr.put(o);",
+              "                }",
+              "                return arr.toString();",
+              "            } catch (Exception e) {",
+              "                return \"[]\";",
+              "            }",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public String connectWifi(String ssid, String password) {",
+              "            if (ssid == null || ssid.trim().isEmpty()) return \"Chưa nhập tên Wi-Fi\";",
+              "            try {",
+              "                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);",
+              "                if (wm == null) return \"Không truy cập được Wi-Fi\";",
+              "                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {",
+              "                    WifiNetworkSuggestion.Builder b = new WifiNetworkSuggestion.Builder().setSsid(ssid.trim());",
+              "                    if (password != null && !password.isEmpty()) b.setWpa2Passphrase(password);",
+              "                    List<WifiNetworkSuggestion> list = new ArrayList<>();",
+              "                    list.add(b.build());",
+              "                    wm.addNetworkSuggestions(list);",
+              "                    openWifiSettings();",
+              "                    return \"📶 Đã lưu Wi-Fi \" + ssid + \" — bấm chọn mạng trên bảng Wi-Fi để chạy Online ngay!\";",
+              "                } else {",
+              "                    if (!wm.isWifiEnabled()) wm.setWifiEnabled(true);",
+              "                    WifiConfiguration cfg = new WifiConfiguration();",
+              "                    cfg.SSID = \"\\\"\" + ssid.trim() + \"\\\"\";",
+              "                    if (password != null && !password.isEmpty()) {",
+              "                        cfg.preSharedKey = \"\\\"\" + password + \"\\\"\";",
+              "                    } else {",
+              "                        cfg.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE);",
+              "                    }",
+              "                    int netId = wm.addNetwork(cfg);",
+              "                    if (netId != -1) {",
+              "                        wm.disconnect();",
+              "                        wm.enableNetwork(netId, true);",
+              "                        wm.reconnect();",
+              "                        return \"📶 Đang kết nối trực tiếp Wi-Fi \" + ssid + \" để chạy Online!\";",
+              "                    }",
+              "                    openWifiSettings();",
+              "                    return \"⚙️ Đang mở cài đặt Wi-Fi...\";",
+              "                }",
+              "            } catch (Exception e) {",
+              "                openWifiSettings();",
+              "                return \"⚙️ Đang mở bảng chọn Wi-Fi...\";",
+              "            }",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public void openMobileNetworkSettings() {",
+              "            runOnUiThread(() -> {",
+              "                try {",
+              "                    Intent i = new Intent(Settings.ACTION_DATA_ROAMING_SETTINGS);",
+              "                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);",
+              "                    startActivity(i);",
+              "                } catch (Exception e) {",
+              "                    try {",
+              "                        Intent fallback = new Intent(Settings.ACTION_NETWORK_OPERATOR_SETTINGS);",
+              "                        fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);",
+              "                        startActivity(fallback);",
+              "                    } catch (Exception ignored) {}",
+              "                }",
+              "            });",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public void openWifiSettings() {",
+              "            runOnUiThread(() -> {",
+              "                try {",
+              "                    Intent i = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q",
+              "                            ? new Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)",
+              "                            : new Intent(Settings.ACTION_WIFI_SETTINGS);",
+              "                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);",
+              "                    startActivity(i);",
+              "                } catch (Exception e) {",
+              "                    try {",
+              "                        Intent fallback = new Intent(Settings.ACTION_WIFI_SETTINGS);",
+              "                        fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);",
+              "                        startActivity(fallback);",
+              "                    } catch (Exception ignored) {}",
+              "                }",
+              "            });",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public String scanBluetooth() {",
+              "            if (Build.VERSION.SDK_INT >= 31) {",
+              "                if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED ||",
+              "                    ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {",
+              "                    ActivityCompat.requestPermissions(MainActivity.this, new String[]{Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN}, REQ_BT);",
+              "                    return \"{\\\"needPermission\\\":true}\";",
+              "                }",
+              "            }",
+              "            try {",
+              "                BluetoothManager bm = (BluetoothManager) getApplicationContext().getSystemService(Context.BLUETOOTH_SERVICE);",
+              "                BluetoothAdapter adapter = bm != null ? bm.getAdapter() : BluetoothAdapter.getDefaultAdapter();",
+              "                if (adapter == null) return \"[]\";",
+              "                if (!adapter.isEnabled()) return \"{\\\"btOff\\\":true}\";",
+              "                Set<BluetoothDevice> bonded = adapter.getBondedDevices();",
+              "                JSONArray arr = new JSONArray();",
+              "                if (bonded != null) {",
+              "                    for (BluetoothDevice d : bonded) {",
+              "                        if (d == null) continue;",
+              "                        JSONObject o = new JSONObject();",
+              "                        String name = d.getName();",
+              "                        o.put(\"name\", (name != null && !name.trim().isEmpty()) ? name : d.getAddress());",
+              "                        o.put(\"address\", d.getAddress());",
+              "                        o.put(\"bonded\", true);",
+              "                        arr.put(o);",
+              "                    }",
+              "                }",
+              "                return arr.toString();",
+              "            } catch (Exception e) {",
+              "                return \"[]\";",
+              "            }",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public void openBluetoothSettings() {",
+              "            runOnUiThread(() -> {",
+              "                try {",
+              "                    Intent i = new Intent(Settings.ACTION_BLUETOOTH_SETTINGS);",
+              "                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);",
+              "                    startActivity(i);",
+              "                } catch (Exception ignored) {}",
+              "            });",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public String printBtTextNative(String macAddress, String text) {",
+              "            if (macAddress == null || macAddress.trim().isEmpty()) return \"Chưa chọn máy in Bluetooth!\";",
+              "            new Thread(() -> {",
+              "                BluetoothSocket sock = null;",
+              "                try {",
+              "                    BluetoothManager bm = (BluetoothManager) getApplicationContext().getSystemService(Context.BLUETOOTH_SERVICE);",
+              "                    BluetoothAdapter adapter = bm != null ? bm.getAdapter() : BluetoothAdapter.getDefaultAdapter();",
+              "                    if (adapter == null || !adapter.isEnabled()) return;",
+              "                    BluetoothDevice dev = adapter.getRemoteDevice(macAddress.trim());",
+              "                    UUID spp = UUID.fromString(\"00001101-0000-1000-8000-00805F9B34FB\");",
+              "                    sock = dev.createRfcommSocketToServiceRecord(spp);",
+              "                    try { adapter.cancelDiscovery(); } catch (Exception ignored) {}",
+              "                    sock.connect();",
+              "                    OutputStream os = sock.getOutputStream();",
+              "                    os.write(new byte[]{0x1B, 0x40});",
+              "                    os.write((text != null ? text : \"Solar Ngoc Giau PRO\\n\").getBytes(StandardCharsets.UTF_8));",
+              "                    os.write(new byte[]{0x0A, 0x0A, 0x0A});",
+              "                    os.flush();",
+              "                    Thread.sleep(350);",
+              "                } catch (Exception ignored) {",
+              "                } finally {",
+              "                    if (sock != null) { try { sock.close(); } catch (Exception ignored) {} }",
+              "                }",
+              "            }).start();",
+              "            return \"🖨️ Đã gửi lệnh in qua Bluetooth!\";",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public String downloadAndInstallApk(String rawUrl, String version) {",
+              "            if (otaDownloading) return \"Đang tải bản cập nhật...\";",
+              "            if (rawUrl == null || rawUrl.trim().isEmpty()) {",
+              "                notifyOtaProgress(\"error\", 0, 0, 0, \"Chưa có link file APK trực tiếp!\");",
+              "                return \"Thiếu URL APK\";",
+              "            }",
+              "            otaDownloading = true;",
+              "            notifyOtaProgress(\"downloading\", 1, 0, 0, \"Đang kết nối Google Drive để tải bản v\" + (version != null ? version : \"mới\") + \"...\");",
+              "            new Thread(() -> {",
+              "                HttpURLConnection conn = null;",
+              "                try {",
+              "                    String url = normalizeDriveApkUrl(rawUrl);",
+              "                    conn = openFollowingRedirects(url, null);",
+              "                    String ctype = conn.getContentType();",
+              "                    if (ctype != null && ctype.toLowerCase().contains(\"text/html\")) {",
+              "                        ByteArrayOutputStream htmlBuf = new ByteArrayOutputStream();",
+              "                        InputStream his = conn.getInputStream();",
+              "                        byte[] hb = new byte[4096]; int hr; int htot = 0;",
+              "                        while ((hr = his.read(hb)) != -1 && htot < 131072) { htmlBuf.write(hb, 0, hr); htot += hr; }",
+              "                        his.close();",
+              "                        String setCookie = conn.getHeaderField(\"Set-Cookie\");",
+              "                        String ck = (setCookie != null) ? setCookie.split(\";\")[0] : null;",
+              "                        conn.disconnect();",
+              "                        String page = htmlBuf.toString(\"UTF-8\");",
+              "                        Matcher um = Pattern.compile(\"name=\\\"uuid\\\"\\s+value=\\\"([^\\\"]+)\\\"\").matcher(page);",
+              "                        Matcher cm = Pattern.compile(\"name=\\\"confirm\\\"\\s+value=\\\"([^\\\"]+)\\\"\").matcher(page);",
+              "                        String retryUrl = url;",
+              "                        if (cm.find()) retryUrl += (retryUrl.contains(\"?\") ? \"&\" : \"?\") + \"confirm=\" + cm.group(1);",
+              "                        if (um.find()) retryUrl += \"&uuid=\" + um.group(1);",
+              "                        conn = openFollowingRedirects(retryUrl, ck);",
+              "                    }",
+              "                    int code = conn.getResponseCode();",
+              "                    if (code < 200 || code >= 300) throw new Exception(\"HTTP \" + code);",
+              "                    long total = conn.getContentLengthLong();",
+              "                    File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);",
+              "                    if (dir == null) dir = getCacheDir();",
+              "                    if (!dir.exists()) dir.mkdirs();",
+              "                    File outFile = new File(dir, \"Solar-Ngoc-Giau-PRO-update.apk\");",
+              "                    if (outFile.exists()) outFile.delete();",
+              "                    InputStream in = new BufferedInputStream(conn.getInputStream(), 16384);",
+              "                    FileOutputStream fos = new FileOutputStream(outFile);",
+              "                    byte[] buf = new byte[16384];",
+              "                    long loaded = 0;",
+              "                    long lastUi = 0;",
+              "                    int n;",
+              "                    while ((n = in.read(buf)) != -1) {",
+              "                        fos.write(buf, 0, n);",
+              "                        loaded += n;",
+              "                        long now = System.currentTimeMillis();",
+              "                        if (now - lastUi >= 160) {",
+              "                            lastUi = now;",
+              "                            int pct = (total > 0) ? (int) Math.min(99, (loaded * 100L) / total) : 50;",
+              "                            String mb = String.format(java.util.Locale.US, \"%.1f MB\", loaded / 1048576.0);",
+              "                            String totMb = (total > 0) ? String.format(java.util.Locale.US, \" / %.1f MB\", total / 1048576.0) : \"\";",
+              "                            notifyOtaProgress(\"downloading\", pct, loaded, total, \"Đang tải bản cập nhật: \" + mb + totMb);",
+              "                        }",
+              "                    }",
+              "                    fos.flush(); fos.close(); in.close();",
+              "                    byte[] hdr = new byte[4];",
+              "                    FileInputStream fis = new FileInputStream(outFile);",
+              "                    int hr = fis.read(hdr); fis.close();",
+              "                    if (hr < 4 || hdr[0] != 0x50 || hdr[1] != 0x4B || outFile.length() < 100000) {",
+              "                        outFile.delete();",
+              "                        throw new Exception(\"Tệp tải về không phải file APK hợp lệ (kiểm tra quyền chia sẻ công khai trên Google Drive)!\");",
+              "                    }",
+              "                    launchApkInstaller(outFile);",
+              "                } catch (Exception e) {",
+              "                    notifyOtaProgress(\"error\", 0, 0, 0, \"Lỗi tải OTA: \" + e.getMessage());",
+              "                } finally {",
+              "                    if (conn != null) { try { conn.disconnect(); } catch (Exception ignored) {} }",
+              "                    otaDownloading = false;",
+              "                }",
+              "            }).start();",
+              "            return \"OK\";",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public String enterChatBubble() {",
+              "            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(MainActivity.this)) {",
+              "                showChatBubbleAndMinimize();",
+              "                return \"NEED_PERMISSION\";",
+              "            }",
+              "            showChatBubbleAndMinimize();",
+              "            return \"OK\";",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public String applyHotWebOta(String rawHtmlUrl, String version) {",
+              "            if (otaDownloading) return \"Đang tải bản cập nhật...\";",
+              "            if (rawHtmlUrl == null || rawHtmlUrl.trim().isEmpty()) {",
+              "                notifyOtaProgress(\"error\", 0, 0, 0, \"Chưa có link file index.html trên Google Drive!\");",
+              "                return \"Thiếu URL HTML\";",
+              "            }",
+              "            otaDownloading = true;",
+              "            notifyOtaProgress(\"downloading\", 5, 0, 0, \"Đang tải nóng giao diện v\" + (version != null ? version : \"mới\") + \" từ Google Drive...\");",
+              "            new Thread(() -> {",
+              "                HttpURLConnection conn = null;",
+              "                try {",
+              "                    String url = normalizeDriveApkUrl(rawHtmlUrl);",
+              "                    conn = openFollowingRedirects(url, null);",
+              "                    int code = conn.getResponseCode();",
+              "                    if (code < 200 || code >= 300) throw new Exception(\"HTTP \" + code);",
+              "                    long total = conn.getContentLengthLong();",
+              "                    File otaDir = new File(getFilesDir(), \"sng_web_ota\");",
+              "                    if (!otaDir.exists()) otaDir.mkdirs();",
+              "                    File tmpFile = new File(otaDir, \"index.html.tmp\");",
+              "                    if (tmpFile.exists()) tmpFile.delete();",
+              "                    InputStream in = new BufferedInputStream(conn.getInputStream(), 16384);",
+              "                    FileOutputStream fos = new FileOutputStream(tmpFile);",
+              "                    byte[] buf = new byte[16384];",
+              "                    long loaded = 0; long lastUi = 0; int n;",
+              "                    while ((n = in.read(buf)) != -1) {",
+              "                        fos.write(buf, 0, n); loaded += n;",
+              "                        long now = System.currentTimeMillis();",
+              "                        if (now - lastUi >= 150) {",
+              "                            lastUi = now;",
+              "                            int pct = (total > 0) ? (int) Math.min(92, (loaded * 92L) / total) : 55;",
+              "                            notifyOtaProgress(\"downloading\", pct, loaded, total, \"Đang tải nóng OTA: \" + String.format(java.util.Locale.US, \"%.1f KB\", loaded / 1024.0));",
+              "                        }",
+              "                    }",
+              "                    fos.flush(); fos.close(); in.close();",
+              "                    if (tmpFile.length() < 20000) { tmpFile.delete(); throw new Exception(\"Tệp HTML tải về quá nhỏ hoặc không hợp lệ!\"); }",
+              "                    byte[] head = new byte[512];",
+              "                    FileInputStream fis = new FileInputStream(tmpFile);",
+              "                    int hr = fis.read(head); fis.close();",
+              "                    String headStr = new String(head, 0, Math.max(0, hr), StandardCharsets.UTF_8).toLowerCase();",
+              "                    if (!headStr.contains(\"<!doctype html\") && !headStr.contains(\"<html\")) { tmpFile.delete(); throw new Exception(\"Tệp tải về không phải giao diện index.html hợp lệ!\"); }",
+              "                    notifyOtaProgress(\"downloading\", 95, loaded, total, \"Đang đồng bộ tài nguyên & áp dụng bản mới...\");",
+              "                    copyAssetMusicToOta(otaDir);",
+              "                    File liveFile = new File(otaDir, \"index.html\");",
+              "                    if (liveFile.exists()) liveFile.delete();",
+              "                    if (!tmpFile.renameTo(liveFile)) throw new Exception(\"Không lưu được tệp giao diện mới!\");",
+              "                    notifyOtaProgress(\"reloading\", 100, loaded, total, \"✅ Cập nhật nóng thành công! Đang khởi động lại giao diện...\");",
+              "                    runOnUiThread(() -> {",
+              "                        try {",
+              "                            if (getBridge() != null) getBridge().setServerBasePath(otaDir.getAbsolutePath());",
+              "                        } catch (Exception e) {",
+              "                            notifyOtaProgress(\"error\", 0, 0, 0, \"Lỗi áp dụng OTA: \" + e.getMessage());",
+              "                        }",
+              "                    });",
+              "                } catch (Exception e) {",
+              "                    notifyOtaProgress(\"error\", 0, 0, 0, \"Lỗi cập nhật nóng OTA: \" + e.getMessage());",
+              "                } finally {",
+              "                    if (conn != null) { try { conn.disconnect(); } catch (Exception ignored) {} }",
+              "                    otaDownloading = false;",
+              "                }",
+              "            }).start();",
+              "            return \"OK\";",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public String resetHotWebOta() {",
+              "            runOnUiThread(() -> {",
+              "                try {",
+              "                    SharedPreferences capSp = getSharedPreferences(\"CapWebViewSettings\", MODE_PRIVATE);",
+              "                    capSp.edit().remove(\"serverBasePath\").apply();",
+              "                    if (getBridge() != null) getBridge().setServerAssetPath(\"public\");",
+              "                } catch (Exception ignored) {}",
+              "            });",
+              "            return \"OK\";",
+              "        }",
+              "    }",
+              "}",
+          ]
+          with open(main_act_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(java_lines) + "\n")
+          fp_path = "android/app/src/main/res/xml/file_paths.xml"
+          os.makedirs(os.path.dirname(fp_path), exist_ok=True)
+          with open(fp_path, "w", encoding="utf-8") as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n<paths xmlns:android="http://schemas.android.com/apk/res/android">\n    <external-path name="my_images" path="." />\n    <external-files-path name="ota_downloads" path="." />\n    <cache-path name="ota_cache" path="." />\n</paths>\n')
+          print("Injected SolarNativeBridge (SmartESS + Wi-Fi + 5G + Native OTA APK Installer) into MainActivity.java!")
+          PY
+
+      - name: Generate App Icon from Logo
+        run: |
+          python3 -c "import PIL" 2>/dev/null || pip install --break-system-packages pillow
+          python3 - << 'PY'
+          import base64, io, os, re
+          from PIL import Image, ImageDraw
+
+          with open("www/index.html", "r", encoding="utf-8") as f:
+              html = f.read()
+
+          m = re.search(r'class="brand-logo"[^>]*src="data:image/png;base64,([^"]+)"', html)
+          if not m:
+              raise SystemExit("Khong tim thay logo base64 trong index.html")
+
+          img = Image.open(io.BytesIO(base64.b64decode(m.group(1)))).convert("RGBA")
+
+          densities = {
+              "mdpi": (48, 108),
+              "hdpi": (72, 162),
+              "xhdpi": (96, 216),
+              "xxhdpi": (144, 324),
+              "xxxhdpi": (192, 432),
+          }
+
+          res_dir = "android/app/src/main/res"
+          for name, (sz, fg_sz) in densities.items():
+              d = os.path.join(res_dir, f"mipmap-{name}")
+              os.makedirs(d, exist_ok=True)
+
+              sq = Image.new("RGBA", (sz, sz), (255, 255, 255, 255))
+              logo_sq = img.resize((sz, sz), Image.LANCZOS)
+              sq.paste(logo_sq, (0, 0), logo_sq)
+              sq.save(os.path.join(d, "ic_launcher.png"))
+
+              mask = Image.new("L", (sz, sz), 0)
+              ImageDraw.Draw(mask).ellipse((0, 0, sz, sz), fill=255)
+              rd = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+              rd.paste(sq, (0, 0), mask)
+              rd.save(os.path.join(d, "ic_launcher_round.png"))
+
+              fg = Image.new("RGBA", (fg_sz, fg_sz), (0, 0, 0, 0))
+              inner = int(fg_sz * 0.68)
+              pad = (fg_sz - inner) // 2
+              logo_fg = img.resize((inner, inner), Image.LANCZOS)
+              fg.paste(logo_fg, (pad, pad), logo_fg)
+              fg.save(os.path.join(d, "ic_launcher_foreground.png"))
+
+          bg_xml = os.path.join(res_dir, "values", "ic_launcher_background.xml")
+          os.makedirs(os.path.dirname(bg_xml), exist_ok=True)
+          with open(bg_xml, "w", encoding="utf-8") as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n  <color name="ic_launcher_background">#FFFFFF</color>\n</resources>\n')
+          anydpi = os.path.join(res_dir, "mipmap-anydpi-v26")
+          os.makedirs(anydpi, exist_ok=True)
+          adaptive_xml = '<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n  <background android:drawable="@color/ic_launcher_background"/>\n  <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n</adaptive-icon>\n'
+          for fn in ("ic_launcher.xml", "ic_launcher_round.xml"):
+              with open(os.path.join(anydpi, fn), "w", encoding="utf-8") as f:
+                  f.write(adaptive_xml)
+          for sub in ("drawable", "drawable-v24"):
+              p_old = os.path.join(res_dir, sub, "ic_launcher_foreground.xml")
+              if os.path.exists(p_old):
+                  os.remove(p_old)
+          print("Generated Android app icons + adaptive mipmap-anydpi-v26 successfully!")
+          PY
+
+      - name: Configure Fixed Signing Key & VersionCode (Allow In-Place Update)
+        run: |
+          python3 - << 'PY'
+          import base64, json, os, re, shutil
+
+          ks_target = "android/app/solar-ngoc-giau.keystore"
+          os.makedirs(os.path.dirname(ks_target), exist_ok=True)
+          if os.path.exists("solar-ngoc-giau.keystore"):
+              shutil.copy2("solar-ngoc-giau.keystore", ks_target)
+          else:
+              b64 = """
+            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
+          """.replace("\n", "").replace(" ", "")
+              with open(ks_target, "wb") as f:
+                  f.write(base64.b64decode(b64))
+
+          pkg = json.load(open("package.json", "r", encoding="utf-8"))
+          ver = str(pkg.get("version", "4.0.6")).strip()
+          parts = [int(x) for x in re.findall(r"\d+", ver)[:4]]
+          while len(parts) < 4:
+              parts.append(0)
+          ver_code = parts[0] * 100000 + parts[1] * 1000 + parts[2] * 10 + parts[3]
+
+          gradle_path = "android/app/build.gradle"
+          with open(gradle_path, "r", encoding="utf-8") as f:
+              g = f.read()
+
+          g = re.sub(r"versionCode\s+\d+", f"versionCode {ver_code}", g, count=1)
+          g = re.sub(r'versionName\s+"[^"]*"', f'versionName "{ver}"', g, count=1)
+
+          signing_block = (
+              "    signingConfigs {\n"
+              "        debug {\n"
+              "            storeFile file('solar-ngoc-giau.keystore')\n"
+              "            storePassword 'SolarNgocGiau2026'\n"
+              "            keyAlias 'solarngocgiau'\n"
+              "            keyPassword 'SolarNgocGiau2026'\n"
+              "        }\n"
+              "        release {\n"
+              "            storeFile file('solar-ngoc-giau.keystore')\n"
+              "            storePassword 'SolarNgocGiau2026'\n"
+              "            keyAlias 'solarngocgiau'\n"
+              "            keyPassword 'SolarNgocGiau2026'\n"
+              "        }\n"
+              "    }\n"
+              "    buildTypes {"
+          )
+          if "signingConfig signingConfigs.release" not in g:
+              g = re.sub(r"(buildTypes\s*\{[\s\S]*?release\s*\{)", r"\1\n            signingConfig signingConfigs.release", g, count=1)
+          if "solar-ngoc-giau.keystore" not in g:
+              g = g.replace("    buildTypes {", signing_block, 1)
+
+          with open(gradle_path, "w", encoding="utf-8") as f:
+              f.write(g)
+          print(f"Configured fixed keystore & versionCode={ver_code}, versionName={ver}!")
+          PY
+
+      - name: Build Signed Release APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk ../Solar-Ngoc-Giau-PRO-v4.0.6.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Solar-Ngoc-Giau-PRO-v4.0.6-APK
+          path: Solar-Ngoc-Giau-PRO-v4.0.6.apk

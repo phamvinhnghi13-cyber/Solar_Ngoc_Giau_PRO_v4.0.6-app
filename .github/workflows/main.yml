@@ -1,0 +1,175 @@
+name: Build Solar Ngoc Giau APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Capacitor & Music
+        run: |
+          mkdir -p www/music
+          if [ -f index.html ]; then cp -f index.html www/index.html; fi
+          if [ -d music ]; then cp -rf music/* www/music/ 2>/dev/null || true; fi
+          python3 - << 'PYMP3'
+          import os, urllib.request
+          tracks = {
+              "tuu-am.mp3": "1WzPqA-1AYh4699FPcC3Nt491SlSPqTr3",
+              "duyen-phan.mp3": "1Oplrvq-64MI17kEOoNCoHy1LjaK3YcPx",
+              "ve-duoi-mai-nha.mp3": "1Bi_WtSWI79pS3F0r4xeRvV8QRaCtVEzW",
+              "nho-oi.mp3": "1Sgq4J6qKJmUoDHQl0Pf_Zzlmvml2UXt4",
+          }
+          for fname, fid in tracks.items():
+              dst = os.path.join("www/music", fname)
+              if os.path.exists(dst) and os.path.getsize(dst) > 100000:
+                  continue
+              url = f"https://drive.usercontent.google.com/download?id={fid}&export=download&confirm=t"
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  data = resp.read()
+              if len(data) > 100000 and not data[:20].lstrip().startswith(b"<"):
+                  with open(dst, "wb") as out:
+                      out.write(data)
+          PYMP3
+          cat << 'EOF' > package.json
+          {
+            "name": "solar-ngoc-giau-pro",
+            "version": "4.0.6",
+            "private": true,
+            "dependencies": {
+              "@capacitor/android": "^7.0.0",
+              "@capacitor/cli": "^7.0.0",
+              "@capacitor/core": "^7.0.0"
+            }
+          }
+          EOF
+          cat << 'EOF' > capacitor.config.json
+          {
+            "appId": "com.solarngocgiau.pro",
+            "appName": "Solar Ngoc Giau PRO",
+            "webDir": "www",
+            "android": { "allowMixedContent": true },
+            "plugins": { "CapacitorHttp": { "enabled": true } }
+          }
+          EOF
+          npm install
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+
+      - name: Generate App Icon from Logo
+        run: |
+          python3 -c "import PIL" 2>/dev/null || pip install --break-system-packages pillow
+          python3 - << 'PY'
+          import base64, io, os, re
+          from PIL import Image, ImageDraw
+          html = open("www/index.html", encoding="utf-8").read()
+          m = re.search(r'class="brand-logo"[^>]*src="data:image/png;base64,([^"]+)"', html)
+          if not m:
+              raise SystemExit("Khong tim thay logo base64 trong index.html")
+          img = Image.open(io.BytesIO(base64.b64decode(m.group(1)))).convert("RGBA")
+          res_dir = "android/app/src/main/res"
+          for name, (sz, fg_sz) in {"mdpi":(48,108),"hdpi":(72,162),"xhdpi":(96,216),"xxhdpi":(144,324),"xxxhdpi":(192,432)}.items():
+              d = os.path.join(res_dir, f"mipmap-{name}")
+              os.makedirs(d, exist_ok=True)
+              sq = Image.new("RGBA", (sz, sz), (255, 255, 255, 255))
+              lg_sq = img.resize((sz, sz), Image.LANCZOS)
+              sq.paste(lg_sq, (0, 0), lg_sq)
+              sq.save(os.path.join(d, "ic_launcher.png"))
+              mask = Image.new("L", (sz, sz), 0)
+              ImageDraw.Draw(mask).ellipse((0, 0, sz, sz), fill=255)
+              rd = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+              rd.paste(sq, (0, 0), mask)
+              rd.save(os.path.join(d, "ic_launcher_round.png"))
+              fg = Image.new("RGBA", (fg_sz, fg_sz), (0, 0, 0, 0))
+              inner = int(fg_sz * 0.68)
+              pad = (fg_sz - inner) // 2
+              lg_fg = img.resize((inner, inner), Image.LANCZOS)
+              fg.paste(lg_fg, (pad, pad), lg_fg)
+              fg.save(os.path.join(d, "ic_launcher_foreground.png"))
+          os.makedirs(os.path.join(res_dir, "values"), exist_ok=True)
+          open(os.path.join(res_dir, "values", "ic_launcher_background.xml"), "w", encoding="utf-8").write(
+              '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n  <color name="ic_launcher_background">#FFFFFF</color>\n</resources>\n'
+          )
+          anydpi = os.path.join(res_dir, "mipmap-anydpi-v26")
+          os.makedirs(anydpi, exist_ok=True)
+          ax = '<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n  <background android:drawable="@color/ic_launcher_background"/>\n  <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n</adaptive-icon>\n'
+          open(os.path.join(anydpi, "ic_launcher.xml"), "w", encoding="utf-8").write(ax)
+          open(os.path.join(anydpi, "ic_launcher_round.xml"), "w", encoding="utf-8").write(ax)
+          for sub in ("drawable", "drawable-v24"):
+              p_old = os.path.join(res_dir, sub, "ic_launcher_foreground.xml")
+              if os.path.exists(p_old): os.remove(p_old)
+          PY
+
+      - name: Configure Android & Release Signing
+        run: |
+          python3 - << 'PY'
+          import os, re, shutil
+          mp = "android/app/src/main/AndroidManifest.xml"
+          xml = open(mp, encoding="utf-8").read()
+          for p in ["android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE", "android.permission.CAMERA", "android.permission.POST_NOTIFICATIONS"]:
+              if p not in xml:
+                  xml = xml.replace("<application", f'<uses-permission android:name="{p}" />\n    <application', 1)
+          if "usesCleartextTraffic" not in xml:
+              xml = xml.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+          open(mp, "w", encoding="utf-8").write(xml)
+
+          java_path = "android/app/src/main/java/com/solarngocgiau/pro/MainActivity.java"
+          os.makedirs(os.path.dirname(java_path), exist_ok=True)
+          open(java_path, "w", encoding="utf-8").write(
+              "package com.solarngocgiau.pro;\n"
+              "import android.os.Bundle;\n"
+              "import android.webkit.WebView;\n"
+              "import com.getcapacitor.BridgeActivity;\n"
+              "public class MainActivity extends BridgeActivity {\n"
+              "  @Override protected void onCreate(Bundle savedInstanceState) {\n"
+              "    super.onCreate(savedInstanceState);\n"
+              "    WebView wv = getBridge().getWebView();\n"
+              "    if (wv != null) wv.getSettings().setMediaPlaybackRequiresUserGesture(false);\n"
+              "  }\n"
+              "}\n"
+          )
+
+          gp = "android/app/build.gradle"
+          g = open(gp, encoding="utf-8").read()
+          g = re.sub(r"versionCode\s+\d+", "versionCode 400060", g, count=1)
+          g = re.sub(r'versionName\s+"[^"]*"', 'versionName "4.0.6"', g, count=1)
+          if os.path.exists("solar-ngoc-giau.keystore"):
+              shutil.copy2("solar-ngoc-giau.keystore", "android/app/solar-ngoc-giau.keystore")
+              sign = "    signingConfigs {\n        release {\n            storeFile file('solar-ngoc-giau.keystore')\n            storePassword 'SolarNgocGiau2026'\n            keyAlias 'solarngocgiau'\n            keyPassword 'SolarNgocGiau2026'\n        }\n    }\n    buildTypes {"
+              if "signingConfig signingConfigs.release" not in g:
+                  g = re.sub(r"(buildTypes\s*\{[\s\S]*?release\s*\{)", r"\1\n            signingConfig signingConfigs.release", g, count=1)
+              if "solar-ngoc-giau.keystore" not in g:
+                  g = g.replace("    buildTypes {", sign, 1)
+          open(gp, "w", encoding="utf-8").write(g)
+          PY
+
+      - name: Build Signed Release APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk ../Solar-Ngoc-Giau-PRO-v4.0.6.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Solar-Ngoc-Giau-PRO-v4.0.6-APK
+          path: Solar-Ngoc-Giau-PRO-v4.0.6.apk
